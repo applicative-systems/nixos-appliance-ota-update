@@ -37,20 +37,51 @@
           # macOS however needs linux-builder setup:
           # https://nixcademy.com/posts/macos-linux-builder/
           linuxSystem = toLinux system;
-          defaultImage = extendConfiguration inputs.self.nixosConfigurations.appliance (
-            { lib, ... }:
-            {
-              nixpkgs = {
-                buildPlatform = lib.mkDefault linuxSystem;
-                hostPlatform = lib.mkDefault linuxSystem;
+          mkBaseImage =
+            baseConfig:
+            extendConfiguration baseConfig (
+              { lib, ... }:
+              {
+                nixpkgs = {
+                  buildPlatform = lib.mkDefault linuxSystem;
+                  hostPlatform = lib.mkDefault linuxSystem;
+                };
+                system.image.version = lib.mkDefault "1";
+              }
+            );
+          mkVariantPackages =
+            prefix: updatePrefix: baseConfig:
+            let
+              imgV1 = mkBaseImage baseConfig;
+              imgV2 = extendConfiguration imgV1 {
+                system.image.version = "2";
               };
-              system.image.version = lib.mkDefault "1";
-            }
-          );
-          defaultImage2 = extendConfiguration defaultImage {
-            system.image.version = "2";
-          };
+            in
+            {
+              "${prefix}-v1" = image imgV1;
+              "${prefix}-v1-x86_64" = image (
+                extendConfiguration imgV1 {
+                  nixpkgs.hostPlatform = "x86_64-linux";
+                }
+              );
+              "${prefix}-v1-aarch64" = image (
+                extendConfiguration imgV1 {
+                  nixpkgs.hostPlatform = "aarch64-linux";
+                }
+              );
 
+              "${updatePrefix}-v2" = sysupdate-package imgV2;
+              "${updatePrefix}-v2-x86_64" = sysupdate-package (
+                extendConfiguration imgV2 {
+                  nixpkgs.hostPlatform = "x86_64-linux";
+                }
+              );
+              "${updatePrefix}-v2-aarch64" = sysupdate-package (
+                extendConfiguration imgV2 {
+                  nixpkgs.hostPlatform = "aarch64-linux";
+                }
+              );
+            };
         in
         {
           run-image = pkgs.callPackage ./run-image.nix {
@@ -61,31 +92,9 @@
               else
                 (import inputs.nixpkgs { system = toLinux system; }).OVMF;
           };
-
-          image-v1 = image defaultImage;
-          image-v1-x86_64 = image (
-            extendConfiguration defaultImage {
-              nixpkgs.hostPlatform = "x86_64-linux";
-            }
-          );
-          image-v1-aarch64 = image (
-            extendConfiguration defaultImage {
-              nixpkgs.hostPlatform = "aarch64-linux";
-            }
-          );
-
-          update-v2 = sysupdate-package defaultImage2;
-          update-v2-x86_64 = sysupdate-package (
-            extendConfiguration defaultImage2 {
-              nixpkgs.hostPlatform = "x86_64-linux";
-            }
-          );
-          update-v2-aarch64 = sysupdate-package (
-            extendConfiguration defaultImage2 {
-              nixpkgs.hostPlatform = "aarch64-linux";
-            }
-          );
         }
+        // mkVariantPackages "image" "update" inputs.self.nixosConfigurations.appliance
+        // mkVariantPackages "minimal" "minimal-update" inputs.self.nixosConfigurations.minimal
       );
 
       checks = inputs.self.packages;
@@ -96,7 +105,7 @@
           inherit (inputs.self.packages.${system}) run-image;
 
           vm-demo =
-            arch:
+            baseConfig: updatePkg: arch:
             let
               demoSystem = "${arch}-linux";
               inherit (inputs.nixpkgs.legacyPackages.${demoSystem}) OVMF;
@@ -105,7 +114,7 @@
               type = "app";
               program =
                 let
-                  appl = extendConfiguration inputs.self.nixosConfigurations.appliance {
+                  appl = extendConfiguration baseConfig {
                     nixpkgs = {
                       buildPlatform = toLinux system;
                       hostPlatform = demoSystem;
@@ -115,9 +124,10 @@
                     systemd.sysupdate.transfers."20-boot-image".Source.Path = "http://localhost/";
                     services.lighttpd = {
                       enable = true;
-                      document-root = inputs.self.packages.${system}.update-v2;
+                      document-root = updatePkg;
                     };
                   };
+                  rawImageName = "${appl.config.system.image.id}_1.raw";
 
                 in
                 builtins.toString (
@@ -125,29 +135,44 @@
                     set -euo pipefail
                     workdir=$(mktemp -d)
                     trap 'rm -rf -- "$workdir"' EXIT
-                    ${pkgs.zstd}/bin/zstd -d ${image appl}/bespokeos_1.raw.zst -o "$workdir/bespokeos_1.raw"
-                    ${pkgs.qemu}/bin/qemu-img resize -f raw "$workdir/bespokeos_1.raw" +6G
+                    ${pkgs.zstd}/bin/zstd -d ${image appl}/${rawImageName}.zst -o "$workdir/${rawImageName}"
+                    ${pkgs.qemu}/bin/qemu-img resize -f raw "$workdir/${rawImageName}" +6G
                     ${
                       run-image.override {
                         targetArch = arch;
                         inherit OVMF;
                       }
-                    }/bin/run-image "$workdir/bespokeos_1.raw"
+                    }/bin/run-image "$workdir/${rawImageName}"
                   ''
                 );
             };
         in
         {
           default = inputs.self.apps.${system}."vm-demo-${pkgs.stdenv.hostPlatform.qemuArch}";
-          vm-demo-x86_64 = vm-demo "x86_64";
-          vm-demo-aarch64 = vm-demo "aarch64";
+          vm-demo-x86_64 =
+            vm-demo inputs.self.nixosConfigurations.appliance inputs.self.packages.${system}.update-v2
+              "x86_64";
+          vm-demo-aarch64 =
+            vm-demo inputs.self.nixosConfigurations.appliance inputs.self.packages.${system}.update-v2
+              "aarch64";
+          vm-demo-minimal-x86_64 =
+            vm-demo inputs.self.nixosConfigurations.minimal inputs.self.packages.${system}.minimal-update-v2
+              "x86_64";
+          vm-demo-minimal-aarch64 =
+            vm-demo inputs.self.nixosConfigurations.minimal inputs.self.packages.${system}.minimal-update-v2
+              "aarch64";
         }
       );
 
       # debug image size on this as shown in:
       # https://nixcademy.com/posts/minimizing-nixos-images/
-      nixosConfigurations.appliance = inputs.nixpkgs.lib.nixosSystem {
-        modules = [ ./system-configuration/configuration.nix ];
+      nixosConfigurations = {
+        appliance = inputs.nixpkgs.lib.nixosSystem {
+          modules = [ ./system-configuration/configuration.nix ];
+        };
+        minimal = inputs.nixpkgs.lib.nixosSystem {
+          modules = [ ./system-configuration/minimal.nix ];
+        };
       };
     };
 }

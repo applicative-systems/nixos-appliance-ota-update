@@ -40,7 +40,7 @@ in
   # boot is systemd-boot + UKI
   boot.loader.grub.enable = false;
 
-  system.image.id = "bespokeos";
+  system.image.id = lib.mkDefault "bespokeos";
   system.nixos.distroName = "BespokeOS";
 
   # First-boot initrd and runtime systemd-repart configuration
